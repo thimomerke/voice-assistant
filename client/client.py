@@ -1,6 +1,12 @@
+import os
+
 from pathlib import Path
+from fastapi import requests
+import soundfile as sf
+import tempfile
 
 import numpy as np
+import requests
 import sounddevice as sd
 import sherpa_onnx
 import soundfile as sf
@@ -40,6 +46,19 @@ if __name__ == "__main__":
     )
     kws_stream = spotter.create_stream()
 
+    def send_audio(audio):
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
+            tmp_path = tmp.name
+            sf.write(tmp_path, audio, 16000)
+        
+        with open(tmp_path, "rb") as f:
+            response = requests.post(
+                "http://localhost:8000/process",
+                files={"file": ("audio.wav", f, "audio/wav")}
+            )
+        os.remove(tmp_path)
+        return response.json()
+
     def record():
         sd.play(beep1_data, beep1_rate)
         sd.wait()  # Wait for beep to finish
@@ -47,8 +66,8 @@ if __name__ == "__main__":
         print("Recording... (listening for silence to stop)")
         frames = []
         chunk_size = 1024
-        silence_threshold = 0.005  # Adjust based on your environment
-        silence_duration_frames = int(1.0 * 16000 / chunk_size)  # ~1.0 seconds of silence
+        silence_threshold = 0.005  # Adjust based on  environment
+        silence_duration_frames = int(1.0 * 16000 / chunk_size)  # 1.0 seconds of silence
         consecutive_silent_frames = 0
         
         def is_silent(chunk, threshold):
@@ -70,10 +89,13 @@ if __name__ == "__main__":
                     consecutive_silent_frames = 0
         
         audio = np.concatenate(frames)
-        print("Playing back recording...")
-        sd.play(audio, 16000)
-        sd.wait()
-        print("Playback finished.")
+        response = send_audio(audio)
+        print("Response from server:", response)
+
+        #print("Playing back recording...")
+        #sd.play(audio, 16000)
+        #sd.wait()
+        #print("Playback finished.")
 
     def callback(indata, frames, _t, _s):
         kws_stream.accept_waveform(16000, indata[:, 0])
