@@ -1,7 +1,7 @@
 import os
+from io import BytesIO
 
 from pathlib import Path
-from fastapi import requests
 import soundfile as sf
 import tempfile
 
@@ -9,7 +9,6 @@ import numpy as np
 import requests
 import sounddevice as sd
 import sherpa_onnx
-import soundfile as sf
 
 MAIN_DIR = Path(__file__).resolve().parent
 MODEL_DIR = MAIN_DIR / "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
@@ -51,13 +50,22 @@ if __name__ == "__main__":
             tmp_path = tmp.name
             sf.write(tmp_path, audio, 16000)
         
-        with open(tmp_path, "rb") as f:
-            response = requests.post(
-                "http://localhost:8000/process",
-                files={"file": ("audio.wav", f, "audio/wav")}
-            )
-        os.remove(tmp_path)
-        return response.json()
+        try:
+            with open(tmp_path, "rb") as f:
+                response = requests.post(
+                    "http://localhost:8000/process",
+                    files={"file": ("audio.wav", f, "audio/wav")},
+                    timeout=60,
+                )
+            response.raise_for_status()
+            return response
+        finally:
+            os.remove(tmp_path)
+
+    def play_response_audio(response):
+        audio, sample_rate = sf.read(BytesIO(response.content), dtype="float32")
+        sd.play(audio, sample_rate)
+        sd.wait()
 
     def record():
         sd.play(beep1_data, beep1_rate)
@@ -90,12 +98,9 @@ if __name__ == "__main__":
         
         audio = np.concatenate(frames)
         response = send_audio(audio)
-        print("Response from server:", response)
-
-        #print("Playing back recording...")
-        #sd.play(audio, 16000)
-        #sd.wait()
-        #print("Playback finished.")
+        print("Transcribed text:", response.headers.get("X-Transcribed-Text", ""))
+        print("Assistant response:", response.headers.get("X-Assistant-Text", ""))
+        play_response_audio(response)
 
     def callback(indata, frames, _t, _s):
         kws_stream.accept_waveform(16000, indata[:, 0])
