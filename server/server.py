@@ -41,57 +41,113 @@ def get_piper_voice():
 
     return voice
 
-def run_agent(text):
-    # Get Home Assistant configuration from environment variables
+def call_conversation_process(text, agent_id=None):
     hass_url = os.getenv("HASS_URL", "http://homeassistant.local:8123").rstrip("/")
     hass_token = os.getenv("HASS_TOKEN", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJiYmM2N2I2NzRiNDQ0MmNmOGU5MjEwZmNlNWZkYTU1NCIsImlhdCI6MTc3Njg5NzMwMywiZXhwIjoyMDkyMjU3MzAzfQ.D-s3tQPsZ9RBw1PxchQERUc684HcfRphnP2gIIxEPdE")
     hass_language = os.getenv("HASS_LANGUAGE")
-    hass_agent_id = "conversation.ollama_conversation" #os.getenv("HASS_AGENT_ID")
-    
+
     if not hass_url or not hass_token:
-        # Fallback: return the transcribed text if HA not configured
-        return f"Home Assistant not configured. Transcribed: {text}", "home_assistant"
-    
+        raise RuntimeError("Home Assistant is not configured")
+
+    url = f"{hass_url}/api/conversation/process"
+    headers = {
+        "Authorization": f"Bearer {hass_token}",
+        "Content-Type": "application/json"
+    }
+    data = {"text": text}
+    if hass_language:
+        data["language"] = hass_language
+    if agent_id:
+        data["agent_id"] = agent_id
+
+    print(f"Calling Home Assistant conversation agent: {agent_id or 'default'}")
+    print(f"Conversation payload: {data}")
+
+    response = requests.post(url, headers=headers, json=data, timeout=30)
+    response.raise_for_status()
+
+    result = response.json()
+    print("Home Assistant response:", result)
+    return result
+
+
+def extract_speech(result):
+    return (
+        result.get("response", {})
+        .get("speech", {})
+        .get("plain", {})
+        .get("speech")
+    )
+
+
+def home_assistant_should_fallback(result):
+    response = result.get("response", {})
+    intent = response.get("intent", {}) or {}
+    intent_name = intent.get("name")
+    confidence = float(intent.get("confidence", 0.0) or 0.0)
+    speech = extract_speech(result) or ""
+    response_type = response.get("response_type", "")
+    data = response.get("data", {}) or {}
+
+    fallback_phrases = [
+        "i'm sorry",
+        "i don't know",
+        "i cannot",
+        "sorry, i",
+        "i'm not sure",
+        "i don't understand",
+        "i can't help",
+    ]
+
+    if not speech:
+        return True
+    if any(phrase in speech.lower() for phrase in fallback_phrases):
+        return True
+
+    # Some HA responses, such as time queries, return action_done without an intent.
+    if response_type == "action_done":
+        failed = data.get("failed") or []
+        success = data.get("success") or []
+        if failed:
+            return True
+        if success or speech:
+            return False
+        return True
+
+    if intent_name and intent_name.startswith("Hass"):
+        if confidence < float(os.getenv("HASS_FALLBACK_CONFIDENCE", "0.5")):
+            return True
+        return False
+
+    # If the response has speech and not a known fallback phrase, accept it.
+    return False
+
+
+def run_agent(text):
+    hass_agent_id = os.getenv("HASS_AGENT_ID", "conversation.home_assistant")
+    fallback_agent_id = os.getenv("HASS_FALLBACK_AGENT_ID", "conversation.ollama_conversation")
+
     try:
-        # We already have text from Whisper, so use the supported conversation API.
-        # The Assist voice pipeline itself is exposed over WebSocket, not this REST path.
-        url = f"{hass_url}/api/conversation/process"
-        headers = {
-            "Authorization": f"Bearer {hass_token}",
-            "Content-Type": "application/json"
-        }
-        data = {
-            "text": text
-        }
-        if hass_language:
-            data["language"] = hass_language
-        if hass_agent_id:
-            data["agent_id"] = hass_agent_id
+        ha_result = call_conversation_process(text, agent_id=hass_agent_id)
+        speech = extract_speech(ha_result)
+        if speech and not home_assistant_should_fallback(ha_result):
+            return speech, hass_agent_id
 
-        selected_agent = hass_agent_id or "home_assistant"
-        print(f"Calling Home Assistant conversation agent: {selected_agent}")
-        
-        response = requests.post(url, headers=headers, json=data, timeout=30)
-        response.raise_for_status()
-        
-        result = response.json()
-        
-        # Extract the spoken response text from the conversation result.
-        speech = (
-            result.get("response", {})
-            .get("speech", {})
-            .get("plain", {})
-            .get("speech")
-        )
-        if speech:
-            return speech, selected_agent
+        print("Home Assistant did not return a valid HA intent; falling back to", fallback_agent_id)
+        if fallback_agent_id == hass_agent_id:
+            return speech or f"Unexpected Home Assistant response format: {ha_result}", hass_agent_id
 
-        return f"Unexpected Home Assistant response format: {result}", selected_agent
-            
+        fallback_result = call_conversation_process(text, agent_id=fallback_agent_id)
+        fallback_speech = extract_speech(fallback_result)
+        if fallback_speech:
+            return fallback_speech, fallback_agent_id
+
+        return f"Unexpected fallback response format: {fallback_result}", fallback_agent_id
+
     except requests.exceptions.RequestException as e:
-        return f"Error calling Home Assistant: {str(e)}", hass_agent_id or "home_assistant"
+        return f"Error calling Home Assistant: {str(e)}", hass_agent_id
     except Exception as e:
-        return f"Unexpected error: {str(e)}", hass_agent_id or "home_assistant"
+        return f"Unexpected error: {str(e)}", hass_agent_id
 
 
 def synthesize_speech(text):
